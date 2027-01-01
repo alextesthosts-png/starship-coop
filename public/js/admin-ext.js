@@ -40,7 +40,8 @@ function renderMediaStatus() {
   }
   $('dropzone').classList.remove('disabled');
   const imgs = media.items.filter((m) => m.kind === 'image').length, sounds = media.items.filter((m) => m.kind === 'sound').length, models = media.items.length - imgs - sounds;
-  box.innerHTML = `<div class="stat-row"><div><b>${media.items.length}</b><span>files</span></div><div><b>${imgs}</b><span>images</span></div><div><b>${models}</b><span>models</span></div><div><b>${fmtBytes(s.bytes || 0)}</b><span>stored</span></div><div class="grow muted small">Railway bucket <code>${esc(s.bucket)}</code></div></div>`;
+  const storageLabel = s.mode === 'local' ? 'Local volume' : 'S3 bucket';
+  box.innerHTML = `<div class="stat-row"><div><b>${media.items.length}</b><span>files</span></div><div><b>${imgs}</b><span>images</span></div><div><b>${models}</b><span>models</span></div><div><b>${fmtBytes(s.bytes || 0)}</b><span>stored</span></div><div class="grow muted small">${storageLabel} <code>${esc(s.bucket)}</code></div></div>`;
 }
 let filter = 'all';
 $('media-filter').onclick = (e) => { const b = e.target.closest('button'); if (!b) return; filter = b.dataset.f; [...$('media-filter').children].forEach((x) => x.classList.toggle('on', x === b)); renderMediaGrid(); };
@@ -96,7 +97,7 @@ $('media-grid').addEventListener('click', async (e) => {
   else if (b.dataset.act === 'optimize') window.VWS?.openOptimizer({ url: m.url, name: m.name });
 });
 $('btn-resync').onclick = async () => {
-  try { const r = await V.api('POST', 'media/resync'); media.items = r.items; renderMediaStatus(); renderMediaGrid(); V.toast(`Bucket re-scanned: ${r.count} files.`); } catch (e) { V.toast(e.message); }
+  try { const r = await V.api('POST', 'media/resync'); media.items = r.items; renderMediaStatus(); renderMediaGrid(); V.toast(`Storage re-scanned: ${r.count} files.`); } catch (e) { V.toast(e.message); }
 };
 
 // ----- uploads (XHR for progress) -----

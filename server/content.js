@@ -28,7 +28,7 @@ export const DEFAULT_CONTENT = {
     quickLabel: 'Quick Play', quickSub: 'join any open wing',
     createLabel: 'Create a Wing', createSub: 'invite friends with a code',
     joinLabel: 'Join with code',
-    forumUrl: process.env.FORUM_URL || 'https://vanguard-forum-production.up.railway.app',
+    forumUrl: (process.env.FORUM_URL ?? '').trim(),
     forumLabel: 'Community Forum',
   },
   announcement: { enabled: false, text: '', style: 'info', image: '' },
