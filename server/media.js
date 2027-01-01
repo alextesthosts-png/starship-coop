@@ -1,12 +1,14 @@
-// Media library stored in the Railway bucket (S3-compatible). Files are served same-origin via /media/<key>.
+// Media library stored in an S3-compatible bucket when S3_* env vars are set, or locally on disk under DATA_DIR/media otherwise. Files are served same-origin via /media/<key>.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { DATA_DIR } from './content.js';
 
 const INDEX_FILE = path.join(DATA_DIR, 'media-index.json');
+const LOCAL_DIR = path.join(DATA_DIR, 'media');
 export const LIMITS = { image: 10 * 1024 * 1024, model: 40 * 1024 * 1024, sound: 15 * 1024 * 1024 };
 const FOLDER = { image: 'images', model: 'models', sound: 'sounds' };
+const KEY_RE = /^(images|models|sounds)\/[\w.-]+$/;
 const CACHE_MAX_BYTES = 64 * 1024 * 1024;   // in-memory cache for hot files (textures, models)
 const CACHE_MAX_FILE = 12 * 1024 * 1024;
 
@@ -15,10 +17,11 @@ const cfg = {
   endpoint: process.env.S3_ENDPOINT, bucket: process.env.S3_BUCKET, region: process.env.S3_REGION || 'auto',
   key: process.env.S3_ACCESS_KEY_ID, secret: process.env.S3_SECRET_ACCESS_KEY,
 };
-export function configured() { return !!(cfg.endpoint && cfg.bucket && cfg.key && cfg.secret); }
+export function usingS3() { return !!(cfg.endpoint && cfg.bucket && cfg.key && cfg.secret); }
+export function configured() { return true; }
 async function client() {
   if (s3) return s3;
-  if (!configured()) throw new Error('The media bucket is not connected (S3_* variables missing).');
+  if (!usingS3()) throw new Error('The S3 media bucket is not connected (S3_* variables missing).');
   S3 = await import('@aws-sdk/client-s3');
   s3 = new S3.S3Client({
     endpoint: cfg.endpoint, region: cfg.region === 'auto' ? 'auto' : cfg.region,
@@ -26,6 +29,13 @@ async function client() {
     forcePathStyle: process.env.S3_PATH_STYLE === '1',
   });
   return s3;
+}
+function localPath(key) {
+  if (!KEY_RE.test(key)) throw Object.assign(new Error('Invalid media key.'), { status: 400 });
+  const root = path.resolve(LOCAL_DIR);
+  const full = path.resolve(root, key);
+  if (!full.startsWith(root + path.sep)) throw Object.assign(new Error('Invalid media key.'), { status: 400 });
+  return full;
 }
 
 // ---------------- index (fast listing + metadata) ----------------
@@ -39,7 +49,15 @@ function saveIndex() {
 export function list() { return [...index].sort((a, b) => b.uploadedAt - a.uploadedAt); }
 export function find(key) { return index.find((m) => m.key === key); }
 export function status() {
-  return { configured: configured(), bucket: cfg.bucket || null, count: index.length, bytes: index.reduce((n, m) => n + m.size, 0), limits: LIMITS };
+  const s3Mode = usingS3();
+  return {
+    configured: configured(),
+    mode: s3Mode ? 's3' : 'local',
+    bucket: s3Mode ? cfg.bucket : LOCAL_DIR,
+    count: index.length,
+    bytes: index.reduce((n, m) => n + m.size, 0),
+    limits: LIMITS,
+  };
 }
 
 // ---------------- validation ----------------
@@ -144,12 +162,20 @@ export async function upload(buf, originalName, by) {
   const id = crypto.randomBytes(6).toString('hex');
   const key = `${FOLDER[t.kind]}/${id}-${cleanName(originalName)}.${t.ext}`;
   const etag = crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
-  const c = await client();
-  await c.send(new S3.PutObjectCommand({
-    Bucket: cfg.bucket, Key: key, Body: buf, ContentType: t.type,
-    CacheControl: 'public, max-age=31536000, immutable',
-    Metadata: { originalname: encodeURIComponent(String(originalName).slice(0, 200)), uploadedby: String(by || '').slice(0, 40) },
-  }));
+  if (usingS3()) {
+    const c = await client();
+    await c.send(new S3.PutObjectCommand({
+      Bucket: cfg.bucket, Key: key, Body: buf, ContentType: t.type,
+      CacheControl: 'public, max-age=31536000, immutable',
+      Metadata: { originalname: encodeURIComponent(String(originalName).slice(0, 200)), uploadedby: String(by || '').slice(0, 40) },
+    }));
+  } else {
+    const dest = localPath(key);
+    fs.mkdirSync(path.dirname(dest), { recursive: true });
+    const tmp = `${dest}.tmp`;
+    fs.writeFileSync(tmp, buf);
+    fs.renameSync(tmp, dest);
+  }
   const item = { key, url: `/media/${key}`, name: String(originalName).slice(0, 120), kind: t.kind, type: t.type, size: buf.length, etag, uploadedAt: Date.now(), by, ...meta, report };
   index.push(item); saveIndex();
   cachePut(key, { buf, type: t.type, etag });
@@ -157,26 +183,44 @@ export async function upload(buf, originalName, by) {
 }
 
 export async function remove(key) {
-  const c = await client();
-  await c.send(new S3.DeleteObjectCommand({ Bucket: cfg.bucket, Key: key }));
+  if (usingS3()) {
+    const c = await client();
+    await c.send(new S3.DeleteObjectCommand({ Bucket: cfg.bucket, Key: key }));
+  } else {
+    fs.rmSync(localPath(key), { force: true });
+  }
   index = index.filter((m) => m.key !== key); saveIndex();
   cache.delete(key);
 }
 
 export async function resync() {
-  // Rebuild the index from what's actually in the bucket (keeps metadata we already know).
-  const c = await client();
+  // Rebuild the index from what's actually in storage (keeps metadata we already know).
   const known = new Map(index.map((m) => [m.key, m]));
   const fresh = [];
-  let token;
-  do {
-    const r = await c.send(new S3.ListObjectsV2Command({ Bucket: cfg.bucket, ContinuationToken: token, MaxKeys: 1000 }));
-    for (const o of r.Contents || []) {
-      if (!/^(images|models|sounds)\//.test(o.Key)) continue;
-      fresh.push(known.get(o.Key) || { key: o.Key, url: `/media/${o.Key}`, name: o.Key.split('/').pop(), kind: o.Key.startsWith('models/') ? 'model' : o.Key.startsWith('sounds/') ? 'sound' : 'image', type: guessType(o.Key), size: o.Size, uploadedAt: +new Date(o.LastModified), by: '?', report: null });
+  if (usingS3()) {
+    const c = await client();
+    let token;
+    do {
+      const r = await c.send(new S3.ListObjectsV2Command({ Bucket: cfg.bucket, ContinuationToken: token, MaxKeys: 1000 }));
+      for (const o of r.Contents || []) {
+        if (!/^(images|models|sounds)\//.test(o.Key)) continue;
+        fresh.push(known.get(o.Key) || { key: o.Key, url: `/media/${o.Key}`, name: o.Key.split('/').pop(), kind: o.Key.startsWith('models/') ? 'model' : o.Key.startsWith('sounds/') ? 'sound' : 'image', type: guessType(o.Key), size: o.Size, uploadedAt: +new Date(o.LastModified), by: '?', report: null });
+      }
+      token = r.IsTruncated ? r.NextContinuationToken : undefined;
+    } while (token);
+  } else {
+    for (const dir of ['images', 'models', 'sounds']) {
+      const fullDir = path.join(LOCAL_DIR, dir);
+      if (!fs.existsSync(fullDir)) continue;
+      for (const entry of fs.readdirSync(fullDir, { withFileTypes: true })) {
+        if (!entry.isFile() || entry.name.endsWith('.tmp')) continue;
+        const key = `${dir}/${entry.name}`;
+        if (!KEY_RE.test(key)) continue;
+        const st = fs.statSync(path.join(fullDir, entry.name));
+        fresh.push(known.get(key) || { key, url: `/media/${key}`, name: entry.name, kind: dir === 'models' ? 'model' : dir === 'sounds' ? 'sound' : 'image', type: guessType(key), size: st.size, uploadedAt: Math.round(st.mtimeMs), by: '?', report: null });
+      }
     }
-    token = r.IsTruncated ? r.NextContinuationToken : undefined;
-  } while (token);
+  }
   index = fresh; saveIndex();
   return index.length;
 }
@@ -190,10 +234,10 @@ function cachePut(key, v) {
   for (const [k, old] of cache) { if (cacheBytes <= CACHE_MAX_BYTES) break; cache.delete(k); cacheBytes -= old.buf.length; }
 }
 export async function serve(req, res, key) {
-  if (!/^(images|models|sounds)\/[\w.-]+$/.test(key)) { res.writeHead(404); return res.end(); }
+  if (!KEY_RE.test(key)) { res.writeHead(404); return res.end(); }
   let hit = cache.get(key);
   if (hit) { cache.delete(key); cache.set(key, hit); }   // LRU touch
-  else {
+  else if (usingS3()) {
     try {
       const c = await client();
       const r = await c.send(new S3.GetObjectCommand({ Bucket: cfg.bucket, Key: key }));
@@ -202,6 +246,18 @@ export async function serve(req, res, key) {
       cachePut(key, hit);
     } catch (e) {
       const notFound = e?.name === 'NoSuchKey' || e?.$metadata?.httpStatusCode === 404;
+      res.writeHead(notFound ? 404 : 502, { 'content-type': 'text/plain' });
+      return res.end(notFound ? 'Not found' : 'Media storage unavailable');
+    }
+  } else {
+    try {
+      const buf = await fs.promises.readFile(localPath(key));
+      const known = find(key);
+      const etag = known?.etag || crypto.createHash('sha1').update(buf).digest('hex').slice(0, 16);
+      hit = { buf, type: known?.type || guessType(key), etag };
+      cachePut(key, hit);
+    } catch (e) {
+      const notFound = e?.code === 'ENOENT';
       res.writeHead(notFound ? 404 : 502, { 'content-type': 'text/plain' });
       return res.end(notFound ? 'Not found' : 'Media storage unavailable');
     }

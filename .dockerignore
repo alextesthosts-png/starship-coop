@@ -1,0 +1,10 @@
+.git
+.gitignore
+.github
+node_modules
+data
+forum
+test
+*.md
+.DS_Store
+*.log
